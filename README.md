@@ -19,6 +19,8 @@ Replace this paragraph with your own summary of what your version does.
 
 Explain your design in plain language.
 
+I use the numeralical features all (0-1) aswell as tempo (i normalized this by 200 in order to keep it consitent with everything else). The title is ignored. the categorical variables for now we are just doing an extremely small weight of 0.1, if the user has not named there fav then we dont include it.
+
 Some prompts to answer:
 
 - What features does each `Song` use in your system
@@ -209,3 +211,4 @@ A few sentences about what you learned:
 - How did building this change how you think about real music recommenders
 - Where do you think human judgment still matters, even if the model seems "smart"
 
+/Users/rayyanscomputer/Desktop/Screenshot 2026-04-18 at 9.11.39 PM.png

@@ -1,0 +1,31 @@
+# flowchart TD
+#     CSV[("data/songs.csv")] -->|load_songs| SONGS["List&lt;Song&gt;<br/>20 entries"]
+#     SONGS -->|_build_genre_profiles<br/>average features per genre,<br/>skip singletons| PROFILES[("genre_profiles<br/>pop, lofi, folk, ..."):::store]
+#
+#     USER["Taste Profile dict<br/>(MAYA_TASTE_PROFILE)"] -->|UserProfile(...)| UP["UserProfile<br/>dataclass"]
+#
+#     SONGS --> LOOP{{"for each song"}}
+#     UP --> LOOP
+#     PROFILES --> LOOP
+#
+#     LOOP --> NUM["Numerical sub-scores<br/>Gaussian(song, target, σ)"]
+#     LOOP --> CAT["Categorical sub-scores"]
+#
+#     NUM --> N1["energy<br/>σ=0.25"]
+#     NUM --> N2["valence<br/>σ=0.30"]
+#     NUM --> N3["danceability<br/>σ=0.30"]
+#     NUM --> N4["acousticness<br/>σ=0.30"]
+#     NUM --> N5["tempo (÷200)<br/>σ=0.15"]
+#
+#     CAT --> C1["genre<br/>profile distance<br/>or exact match"]
+#     CAT --> C2["mood<br/>similarity table<br/>or exact match"]
+#     CAT --> C3["artist<br/>exact match only"]
+#
+#     N1 & N2 & N3 & N4 & N5 & C1 & C2 & C3 --> COMBINE["Weighted average<br/>Σ wᵢ·subᵢ / Σ wᵢ<br/>redistribute if artist unset"]
+#     COMBINE --> FINAL["final score ∈ [0, 1]<br/>+ sub-score breakdown"]
+#
+#     FINAL --> RANK["RANK<br/>sort desc by score"]
+#     RANK --> TOPK["take top k"]
+#     TOPK --> OUT["(song, score, explanation) × k"]
+#
+#     classDef store fill:#eef,stroke:#88a
