@@ -1,8 +1,16 @@
 import csv
 import math
+import warnings
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Tuple
+
+
+class RecommenderWarning(UserWarning):
+    """Warning category for user-profile sanitization events (clamping,
+    unknown labels, ghost artists). Tests can target this category via
+    `pytest.warns(RecommenderWarning)`.
+    """
 
 
 @dataclass
@@ -102,7 +110,62 @@ _MOOD_SIM_PAIRS = {
 }
 MOOD_SIMILARITY = {tuple(sorted(k)): v for k, v in _MOOD_SIM_PAIRS.items()}
 
+KNOWN_MOODS = frozenset(m for pair in _MOOD_SIM_PAIRS for m in pair)
+
+_NUMERIC_RANGES: Dict[str, Tuple[float, float]] = {
+    "energy":       (0.0, 1.0),
+    "valence":      (0.0, 1.0),
+    "danceability": (0.0, 1.0),
+    "acousticness": (0.0, 1.0),
+    "tempo":        (0.0, TEMPO_MAX),
+}
+
 _MAX_EUCLIDEAN = math.sqrt(5)
+
+
+def _clamp(name: str, value: float) -> float:
+    """Clamp a user target into its allowed range, warning if out of bounds.
+
+    Args:
+        name (str): One of _NUMERIC_RANGES keys (energy/valence/...).
+        value (float): The user-supplied target.
+
+    Returns:
+        float: value if in range, else the nearer bound. Emits a
+        RecommenderWarning when clamping occurs.
+    """
+    lo, hi = _NUMERIC_RANGES[name]
+    if value < lo or value > hi:
+        warnings.warn(
+            f"target_{name}={value!r} outside [{lo}, {hi}]; clamping",
+            RecommenderWarning,
+            stacklevel=2,
+        )
+        return max(lo, min(hi, value))
+    return value
+
+
+def _validate_weights(weights: Optional[Dict[str, float]]) -> None:
+    """Reject obviously broken weight dicts early with a clear ValueError.
+
+    Args:
+        weights (dict | None): User-supplied weight overrides.
+
+    Raises:
+        ValueError: if weights contain unknown keys, any negative value, or
+            sum to zero (which would cause a ZeroDivisionError downstream).
+    """
+    if weights is None:
+        return
+    unknown = set(weights) - set(DEFAULT_WEIGHTS)
+    if unknown:
+        raise ValueError(f"unknown weight keys: {sorted(unknown)}")
+    if any(w < 0 for w in weights.values()):
+        raise ValueError(f"weight values must be non-negative, got {dict(weights)}")
+    if sum(weights.values()) <= 0:
+        raise ValueError(
+            f"weight values must sum to a positive number, got {sum(weights.values())}"
+        )
 
 
 def _gaussian(x: float, target: float, sigma: float) -> float:
@@ -239,13 +302,38 @@ def score_song(song: Song, user: UserProfile,
               sorted by contribution descending. Sub-scores contributing less
               than 0.02 are filtered out to keep the list readable.
     """
+    _validate_weights(user.weights)
+    if user.favorite_mood and user.favorite_mood not in KNOWN_MOODS:
+        warnings.warn(
+            f"favorite_mood={user.favorite_mood!r} is not in the mood-similarity "
+            f"table; mood score will be 0 for all non-exact matches",
+            RecommenderWarning,
+            stacklevel=2,
+        )
+    if user.favorite_genre and user.favorite_genre not in genre_profiles:
+        warnings.warn(
+            f"favorite_genre={user.favorite_genre!r} has no centroid in the "
+            f"catalog (unknown label or fewer than 2 songs); genre score will "
+            f"be 0 for all non-exact matches",
+            RecommenderWarning,
+            stacklevel=2,
+        )
+
+    resolved_targets = {
+        "energy":       _clamp("energy", user.target_energy),
+        "valence":      _clamp("valence", _target_or(user.target_valence, 0.6)),
+        "danceability": _clamp("danceability", _target_or(user.target_danceability, 0.6)),
+        "acousticness": _clamp("acousticness", _resolve_acousticness_target(user)),
+        "tempo":        _clamp("tempo", _target_or(user.target_tempo, 110)),
+    }
+
     sub = {
-        "energy":       _gaussian(song.energy, user.target_energy, SIGMAS["energy"]),
-        "valence":      _gaussian(song.valence, _target_or(user.target_valence, 0.6), SIGMAS["valence"]),
-        "danceability": _gaussian(song.danceability, _target_or(user.target_danceability, 0.6), SIGMAS["danceability"]),
-        "acousticness": _gaussian(song.acousticness, _resolve_acousticness_target(user), SIGMAS["acousticness"]),
+        "energy":       _gaussian(song.energy, resolved_targets["energy"], SIGMAS["energy"]),
+        "valence":      _gaussian(song.valence, resolved_targets["valence"], SIGMAS["valence"]),
+        "danceability": _gaussian(song.danceability, resolved_targets["danceability"], SIGMAS["danceability"]),
+        "acousticness": _gaussian(song.acousticness, resolved_targets["acousticness"], SIGMAS["acousticness"]),
         "tempo":        _gaussian(song.tempo_bpm / TEMPO_MAX,
-                                  _target_or(user.target_tempo, 110) / TEMPO_MAX,
+                                  resolved_targets["tempo"] / TEMPO_MAX,
                                   SIGMAS["tempo"]),
         "genre":        _genre_score(song.genre, user.favorite_genre, genre_profiles),
         "mood":         _mood_score(song.mood, user.favorite_mood),
@@ -257,12 +345,13 @@ def score_song(song: Song, user: UserProfile,
     total_w = sum(weights.values())
     final = sum(weights[k] * sub[k] for k in weights) / total_w
 
-    reasons = _build_reasons(sub, weights, total_w, song, user)
+    reasons = _build_reasons(sub, weights, total_w, song, user, resolved_targets)
     return final, reasons
 
 
 def _build_reasons(sub: Dict[str, float], weights: Dict[str, float],
-                   total_w: float, song: Song, user: UserProfile) -> List[str]:
+                   total_w: float, song: Song, user: UserProfile,
+                   resolved_targets: Dict[str, float]) -> List[str]:
     """Format per-feature sub-scores into a contribution-sorted reason list.
 
     Args:
@@ -284,12 +373,13 @@ def _build_reasons(sub: Dict[str, float], weights: Dict[str, float],
         contribution = weights[key] * score / total_w
         if contribution < 0.02:
             continue
-        scored.append((contribution, _reason_detail(key, score, song, user)))
+        scored.append((contribution, _reason_detail(key, score, song, user, resolved_targets)))
     scored.sort(reverse=True)
     return [f"+{c:.2f}  {d}" for c, d in scored]
 
 
-def _reason_detail(key: str, score: float, song: Song, user: UserProfile) -> str:
+def _reason_detail(key: str, score: float, song: Song, user: UserProfile,
+                   resolved_targets: Dict[str, float]) -> str:
     """Produce the human-readable explanation string for a single sub-score.
 
     Args:
@@ -315,19 +405,15 @@ def _reason_detail(key: str, score: float, song: Song, user: UserProfile) -> str
     if key == "artist":
         return f"artist match ({song.artist})"
     if key == "energy":
-        return f"energy {song.energy:.2f} vs target {user.target_energy:.2f}"
+        return f"energy {song.energy:.2f} vs target {resolved_targets['energy']:.2f}"
     if key == "valence":
-        tgt = _target_or(user.target_valence, 0.6)
-        return f"valence {song.valence:.2f} vs target {tgt:.2f}"
+        return f"valence {song.valence:.2f} vs target {resolved_targets['valence']:.2f}"
     if key == "danceability":
-        tgt = _target_or(user.target_danceability, 0.6)
-        return f"danceability {song.danceability:.2f} vs target {tgt:.2f}"
+        return f"danceability {song.danceability:.2f} vs target {resolved_targets['danceability']:.2f}"
     if key == "acousticness":
-        tgt = _resolve_acousticness_target(user)
-        return f"acousticness {song.acousticness:.2f} vs target {tgt:.2f}"
+        return f"acousticness {song.acousticness:.2f} vs target {resolved_targets['acousticness']:.2f}"
     if key == "tempo":
-        tgt = _target_or(user.target_tempo, 110)
-        return f"tempo {song.tempo_bpm:.0f} bpm vs target {tgt:.0f}"
+        return f"tempo {song.tempo_bpm:.0f} bpm vs target {resolved_targets['tempo']:.0f}"
     return key
 
 
@@ -349,6 +435,31 @@ def _explain(reasons: List[str], song: Song) -> str:
     return header + "\n  " + "\n  ".join(reasons)
 
 
+def _drop_ghost_artist(user: UserProfile, artists: set) -> UserProfile:
+    """If the user's favorite_artist is not in the catalog, clear it (and warn).
+
+    Without this cleanup, the default weights keep `artist` in the mix even
+    when no song can possibly match, silently shaving ~10% off every score.
+
+    Args:
+        user (UserProfile): Incoming user profile.
+        artists (set[str]): All artist names present in the catalog.
+
+    Returns:
+        UserProfile: The same profile, or a copy with favorite_artist=None
+        if the artist was a ghost.
+    """
+    if user.favorite_artist and user.favorite_artist not in artists:
+        warnings.warn(
+            f"favorite_artist={user.favorite_artist!r} not in catalog; "
+            f"artist weight will be dropped from scoring",
+            RecommenderWarning,
+            stacklevel=3,
+        )
+        return replace(user, favorite_artist=None)
+    return user
+
+
 class Recommender:
     """Object-oriented recommender. Caches the genre profiles on init so
     per-query scoring is O(n_songs) without re-averaging.
@@ -362,6 +473,7 @@ class Recommender:
         """
         self.songs = songs
         self._genre_profiles = _build_genre_profiles(songs)
+        self._artists = {s.artist for s in songs}
 
     def recommend(self, user: UserProfile, k: int = 5) -> List[Song]:
         """Return the top-k songs for a user, sorted by score descending.
@@ -374,6 +486,7 @@ class Recommender:
             List[Song]: Up to k songs, highest-scored first. Returns fewer
             than k only if the catalog is smaller than k.
         """
+        user = _drop_ghost_artist(user, self._artists)
         scored = [
             (song, score_song(song, user, self._genre_profiles)[0])
             for song in self.songs
@@ -392,6 +505,7 @@ class Recommender:
             str: Human-readable multi-line explanation (header + indented
             reasons). Never empty.
         """
+        user = _drop_ghost_artist(user, self._artists)
         _, reasons = score_song(song, user, self._genre_profiles)
         return _explain(reasons, song)
 
@@ -470,6 +584,7 @@ def recommend_songs(user_prefs: Dict, songs: List[Dict],
     """
     song_objs = [_dict_to_song(d) for d in songs]
     profiles = _build_genre_profiles(song_objs)
+    artists = {s.artist for s in song_objs}
 
     user = UserProfile(
         favorite_genre=user_prefs.get("genre", ""),
@@ -482,6 +597,7 @@ def recommend_songs(user_prefs: Dict, songs: List[Dict],
         target_tempo=user_prefs.get("tempo"),
         favorite_artist=user_prefs.get("artist"),
     )
+    user = _drop_ghost_artist(user, artists)
 
     scored: List[Tuple[Dict, float, str]] = []
     for song_dict, song_obj in zip(songs, song_objs):
